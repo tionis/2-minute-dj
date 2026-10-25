@@ -1,17 +1,15 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
-    "outDir": "dist-server",
-    "rootDir": ".",
+    "lib": ["ES2023"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
     "strict": true,
-    "esModuleInterop": true,
     "skipLibCheck": true,
-    "declaration": false,
-    "sourceMap": true,
+    "noEmit": true,
+    "isolatedModules": true,
     "useDefineForClassFields": false,
-    "types": ["node"]
+    "types": ["@cloudflare/workers-types"]
   },
   "include": [
     "server/**/*.ts",

@@ -95,3 +95,33 @@ export interface CommandAck {
   ok: boolean;
   error?: string;
 }
+
+export interface JoinRequest {
+  type: "join";
+  mode: "host" | "player";
+  authToken: string;
+  peerId: string;
+  playerId?: string;
+  nickname?: string;
+}
+
+export type ClientMessage = JoinRequest | ({ type: "command" } & CommandEnvelope);
+
+export type ServerMessage =
+  | { type: "state"; snapshot: GameStateSnapshot }
+  | ({ type: "ack" } & CommandAck)
+  | { type: "kicked"; reason: string }
+  | { type: "roomClosed"; reason: string };
+
+/** WebSocket close codes the room uses. Codes 4000-4499 are final: the client must not reconnect after them. */
+export const CloseCode = {
+  Left: 4000,
+  Replaced: 4001,
+  Kicked: 4003,
+  Closed: 4004,
+  BadRequest: 4400,
+  Forbidden: 4403,
+  NotFound: 4404,
+  Full: 4429,
+  ServerError: 4500,
+} as const;

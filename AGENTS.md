@@ -4,10 +4,9 @@ Act as a world-class senior frontend and realtime systems engineer. Generate com
 
 - Next.js 16+ with React, TypeScript, App Router, and static export.
 - Tailwind CSS with a mobile-first, responsive design.
-- A self-hosted Colyseus 0.17 server for authoritative realtime rooms.
-- Atomic filesystem snapshots for room recovery.
+- Cloudflare Workers: one SQLite-backed Durable Object per room, using hibernatable WebSockets, synchronous KV storage, and alarms.
+- Workers static assets serving the exported frontend from the same Worker.
 - YouTube IFrame Player API for host playback.
-- A self-contained Podman-compatible OCI image serving both the frontend and realtime API.
 
 # Architecture
 
@@ -15,13 +14,14 @@ This is a server-authoritative party game. Browsers never directly mutate canoni
 
 - The host creates or restores a room identified by a four-letter code.
 - Players connect to that room over WebSockets and send typed commands.
-- `server/game-room.ts` authenticates the browser identity, acknowledges and deduplicates commands, persists state, and publishes snapshots.
+- `server/game-room.ts` is the transport-agnostic room: it authenticates the browser identity, acknowledges and deduplicates commands, persists state, publishes snapshots, and schedules timers. It processes messages one at a time.
+- `server/index.ts` is the Worker entry point: the `GameRoom` Durable Object adapts WebSockets, storage, and alarms to the room; `SummaryArchive` keeps expiring public summaries.
 - `server/game-engine.ts` validates permissions and performs deterministic state transitions.
-- The server owns timers and automatic track advancement. Clients derive countdown displays from timestamps.
+- The server owns timers and automatic track advancement through Durable Object alarms set for the next deadline, never a polling loop. Clients derive countdown displays from timestamps.
 - `src/lib/realtime-client.ts` owns connection and reconnection behavior.
 - `src/lib/store.tsx` exposes connection state to React.
 - `src/lib/db.ts` exposes the explicit typed command surface used by components. Never reintroduce generic client-authored state patches.
-- The exported frontend and WebSocket server share one origin in production. Local development uses Next.js on port 3000 and Colyseus on port 2567.
+- The exported frontend and WebSocket API share one origin in production. Local development uses Next.js on port 3000 and `wrangler dev` on port 2567.
 
 # Authority and permissions
 
@@ -40,7 +40,7 @@ This is a server-authoritative party game. Browsers never directly mutate canoni
 - Bound and validate all client input and persisted data at runtime.
 - Use absolute timestamps instead of broadcasting timer ticks.
 - Keep rooms small and avoid storing media blobs; store YouTube metadata only.
-- Do not introduce hosted databases, hosted realtime platforms, public P2P trackers, Automerge, or Trystero.
+- Keep all state in Durable Objects; do not add other databases, hosted realtime platforms, public P2P trackers, Automerge, or Trystero.
 
 # Media and visuals
 
@@ -50,4 +50,4 @@ This is a server-authoritative party game. Browsers never directly mutate canoni
 
 # Verification
 
-Run `npm run typecheck`, `npm test`, `npm run build`, and `npm run build:server`. Container changes must also pass `podman build --format docker -f Containerfile .` when Podman is available.
+Run `npm run typecheck`, `npm test`, `npm run build`, and `npm run build:server` (a `wrangler deploy --dry-run` bundle). Realtime changes should also be exercised against `wrangler dev`, which runs the real Workers runtime locally.

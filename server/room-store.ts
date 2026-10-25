@@ -1,8 +1,3 @@
-import {
-  closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
-  readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
-} from "node:fs";
-import { join } from "node:path";
 import type { GameStateSnapshot, PublicSummary } from "../src/lib/types.js";
 
 export interface PersistedRoom {
@@ -15,21 +10,28 @@ export interface PersistedRoom {
   updatedAt: number;
 }
 
-export interface RoomStore {
-  load(code: string): PersistedRoom | null;
-  save(code: string, room: PersistedRoom): void;
-  delete(code: string): void;
-  cleanupExpired(): number;
-  healthCheck(): boolean;
-  loadSummary(id: string): PublicSummary | null;
-  saveSummary(summary: PublicSummary): void;
+export const ROOM_TTL_MS = 24 * 60 * 60 * 1000;
+export const SUMMARY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+/** One room's durable snapshot. Synchronous so a save completes before the matching acknowledgement is sent. */
+export interface RoomStorage {
+  load(): PersistedRoom | null;
+  save(room: PersistedRoom): void;
+  delete(): void;
+}
+
+/** The subset of a SQLite-backed Durable Object's synchronous KV API the room needs. */
+export interface SyncKv {
+  get<T = unknown>(key: string): T | undefined;
+  put<T>(key: string, value: T): void;
+  delete(key: string): boolean;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function validateRoom(value: unknown): PersistedRoom {
+export function validateRoom(value: unknown): PersistedRoom {
   if (!isObject(value) || !isObject(value.state) || !isObject(value.state.room)) throw new Error("Invalid room snapshot");
   const state = value.state as unknown as GameStateSnapshot;
   if (!Array.isArray(state.players) || !Array.isArray(state.queueItems)) throw new Error("Invalid room collections");
@@ -53,7 +55,7 @@ function validateRoom(value: unknown): PersistedRoom {
   return { ...value, version: 1, revokedTokens: value.revokedTokens ?? [] } as unknown as PersistedRoom;
 }
 
-function validateSummary(value: unknown): PublicSummary {
+export function validateSummary(value: unknown): PublicSummary {
   if (!isObject(value) || typeof value.id !== "string" || !/^[0-9a-f-]{36}$/i.test(value.id) ||
       typeof value.roomCode !== "string" || typeof value.createdAt !== "number" || !Array.isArray(value.songs) || value.songs.length > 200) {
     throw new Error("Invalid public summary");
@@ -66,123 +68,45 @@ function validateSummary(value: unknown): PublicSummary {
   return value as unknown as PublicSummary;
 }
 
-export class FileRoomStore implements RoomStore {
-  constructor(
-    private readonly directory: string,
-    private readonly ttlMs = 24 * 60 * 60 * 1000,
-    private readonly summaryTtlMs = 90 * 24 * 60 * 60 * 1000,
-  ) {
-    mkdirSync(directory, { recursive: true });
-    mkdirSync(this.summaryDirectory(), { recursive: true });
-  }
+const ROOM_KEY = "room";
+const BACKUP_KEY = "room.bak";
 
-  private path(code: string): string {
-    return join(this.directory, `${code.replace(/[^A-Z]/g, "")}.json`);
-  }
+export class KvRoomStorage implements RoomStorage {
+  constructor(private readonly kv: SyncKv, private readonly ttlMs = ROOM_TTL_MS) {}
 
-  private summaryDirectory(): string { return join(this.directory, "summaries"); }
-  private summaryPath(id: string): string {
-    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("Invalid summary ID");
-    return join(this.summaryDirectory(), `${id}.json`);
-  }
-
-  private read(path: string): PersistedRoom {
-    if (statSync(path).size > 2 * 1024 * 1024) throw new Error("Room snapshot is too large");
-    return validateRoom(JSON.parse(readFileSync(path, "utf8")));
-  }
-
-  load(code: string): PersistedRoom | null {
-    const target = this.path(code);
-    if (!existsSync(target)) return null;
+  load(): PersistedRoom | null {
+    const stored = this.kv.get<string>(ROOM_KEY);
+    if (stored === undefined) return null;
     let room: PersistedRoom;
     try {
-      room = this.read(target);
+      room = this.read(stored);
     } catch (error) {
-      const backup = `${target}.bak`;
-      if (!existsSync(backup)) throw error;
+      const backup = this.kv.get<string>(BACKUP_KEY);
+      if (backup === undefined) throw error;
       room = this.read(backup);
-      this.writeAtomic(target, room, false);
+      this.kv.put(ROOM_KEY, backup);
     }
     if (Date.now() - room.updatedAt > this.ttlMs) {
-      this.delete(code);
+      this.delete();
       return null;
     }
     return room;
   }
 
-  save(code: string, room: PersistedRoom): void {
-    this.writeAtomic(this.path(code), validateRoom(room), true);
+  save(room: PersistedRoom): void {
+    const serialized = JSON.stringify(validateRoom(room));
+    const previous = this.kv.get<string>(ROOM_KEY);
+    if (previous !== undefined) this.kv.put(BACKUP_KEY, previous);
+    this.kv.put(ROOM_KEY, serialized);
   }
 
-  delete(code: string): void {
-    const target = this.path(code);
-    rmSync(target, { force: true });
-    rmSync(`${target}.bak`, { force: true });
+  delete(): void {
+    this.kv.delete(ROOM_KEY);
+    this.kv.delete(BACKUP_KEY);
   }
 
-  cleanupExpired(): number {
-    let removed = 0;
-    const cutoff = Date.now() - this.ttlMs;
-    for (const name of readdirSync(this.directory)) {
-      if (!/^[A-Z]{4}\.json$/.test(name)) continue;
-      const target = join(this.directory, name);
-      try {
-        const room = this.read(target);
-        if (room.updatedAt < cutoff) { this.delete(name.slice(0, 4)); removed++; }
-      } catch {
-        if (statSync(target).mtimeMs < cutoff) { this.delete(name.slice(0, 4)); removed++; }
-      }
-    }
-    const summaryCutoff = Date.now() - this.summaryTtlMs;
-    for (const name of readdirSync(this.summaryDirectory())) {
-      if (!/^[0-9a-f-]{36}\.json$/i.test(name)) continue;
-      const target = join(this.summaryDirectory(), name);
-      try {
-        const summary = validateSummary(JSON.parse(readFileSync(target, "utf8")));
-        if (summary.createdAt < summaryCutoff) { rmSync(target, { force: true }); removed++; }
-      } catch {
-        if (statSync(target).mtimeMs < summaryCutoff) { rmSync(target, { force: true }); removed++; }
-      }
-    }
-    return removed;
-  }
-
-  loadSummary(id: string): PublicSummary | null {
-    const target = this.summaryPath(id);
-    if (!existsSync(target)) return null;
-    const summary = validateSummary(JSON.parse(readFileSync(target, "utf8")));
-    if (Date.now() - summary.createdAt > this.summaryTtlMs) { rmSync(target, { force: true }); return null; }
-    return summary;
-  }
-
-  saveSummary(summary: PublicSummary): void {
-    const validated = validateSummary(summary);
-    this.writeAtomic(this.summaryPath(validated.id), validated, false, this.summaryDirectory());
-  }
-
-  healthCheck(): boolean {
-    const probe = join(this.directory, `.health-${process.pid}`);
-    try {
-      writeFileSync(probe, "ok", { mode: 0o600 });
-      unlinkSync(probe);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private writeAtomic(target: string, room: unknown, backupExisting: boolean, syncDirectory = this.directory): void {
-    const temporary = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    const descriptor = openSync(temporary, "w", 0o600);
-    try {
-      writeFileSync(descriptor, JSON.stringify(room));
-      fsyncSync(descriptor);
-    } finally {
-      closeSync(descriptor);
-    }
-    if (backupExisting && existsSync(target)) copyFileSync(target, `${target}.bak`);
-    renameSync(temporary, target);
-    const directoryDescriptor = openSync(syncDirectory, "r");
-    try { fsyncSync(directoryDescriptor); } finally { closeSync(directoryDescriptor); }
+  private read(serialized: string): PersistedRoom {
+    if (serialized.length > 2 * 1024 * 1024) throw new Error("Room snapshot is too large");
+    return validateRoom(JSON.parse(serialized));
   }
 }

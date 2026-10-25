@@ -1,166 +1,161 @@
-import { defineRoom, defineServer, matchMaker } from "@colyseus/core";
-import { WebSocketTransport } from "@colyseus/ws-transport";
-import express, { type NextFunction, type Request, type Response } from "express";
-import { existsSync } from "node:fs";
-import type { IncomingMessage } from "node:http";
-import path from "node:path";
-import { GameRoom } from "./game-room.js";
+import { DurableObject } from "cloudflare:workers";
+import type { PublicSummary } from "../src/lib/types.js";
+import { GameRoomCore, type AuthenticatedActor, type Connection } from "./game-room.js";
+import { KvRoomStorage, SUMMARY_TTL_MS, validateSummary } from "./room-store.js";
 
-const port = Number(process.env.PORT ?? 2567);
-const hostname = process.env.HOST ?? "0.0.0.0";
-const configuredOrigins = new Set(
-  (process.env.ALLOWED_ORIGINS ?? "").split(",").map((origin) => origin.trim()).filter(Boolean),
-);
-
-function forwardedHost(headers: { get(name: string): string | null }): string {
-  return (headers.get("x-forwarded-host") ?? headers.get("host") ?? "").split(",")[0].trim();
+interface Env {
+  ASSETS: Fetcher;
+  ROOMS: DurableObjectNamespace<GameRoom>;
+  SUMMARIES: DurableObjectNamespace<SummaryArchive>;
 }
 
-function originAllowed(origin: string | undefined | null, host: string): boolean {
+interface Attachment {
+  id: string;
+  actor: AuthenticatedActor | null;
+}
+
+/** One Durable Object per four-letter room code. WebSockets hibernate between messages. */
+export class GameRoom extends DurableObject<Env> {
+  private room: GameRoomCore | null = null;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const code = new URL(request.url).pathname.split("/").pop() ?? "";
+    if (this.ctx.storage.kv.get("code") === undefined) this.ctx.storage.kv.put("code", code);
+    if (request.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
+    const { 0: client, 1: server } = new WebSocketPair();
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ id: crypto.randomUUID(), actor: null } satisfies Attachment);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message !== "string") { socket.close(4400, "Expected text"); return; }
+    await this.core().handleMessage(connection(socket), message);
+  }
+
+  async webSocketClose(socket: WebSocket): Promise<void> {
+    await this.core().handleClose(connection(socket));
+  }
+
+  async webSocketError(socket: WebSocket): Promise<void> {
+    await this.core().handleClose(connection(socket));
+  }
+
+  async alarm(): Promise<void> {
+    await this.core().alarm();
+  }
+
+  private core(): GameRoomCore {
+    this.room ??= new GameRoomCore(this.ctx.storage.kv.get<string>("code") ?? "", new KvRoomStorage(this.ctx.storage.kv), {
+      connections: () => this.ctx.getWebSockets().filter((socket) => socket.readyState === WebSocket.OPEN).map(connection),
+      saveSummary: (summary) => this.env.SUMMARIES.getByName(summary.id).save(summary),
+      setAlarm: (at) => { void (at === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(at)); },
+      later: (callback, ms) => { setTimeout(callback, ms); },
+    });
+    return this.room;
+  }
+}
+
+function connection(socket: WebSocket): Connection {
+  const attachment = (socket.deserializeAttachment() as Attachment | null) ?? { id: "", actor: null };
+  return {
+    id: attachment.id,
+    actor: attachment.actor,
+    authenticate(actor) { socket.serializeAttachment({ ...attachment, actor } satisfies Attachment); },
+    send(message) { try { socket.send(JSON.stringify(message)); } catch { /* the close handler follows */ } },
+    close(code, reason) { try { socket.close(code, reason); } catch { /* already closed */ } },
+  };
+}
+
+/** One Durable Object per public, credential-free session summary. Deletes itself after it expires. */
+export class SummaryArchive extends DurableObject<Env> {
+  async save(summary: PublicSummary): Promise<void> {
+    const validated = validateSummary(summary);
+    this.ctx.storage.kv.put("summary", validated);
+    await this.ctx.storage.setAlarm(validated.createdAt + SUMMARY_TTL_MS);
+  }
+
+  async load(): Promise<PublicSummary | null> {
+    const summary = this.ctx.storage.kv.get<PublicSummary>("summary");
+    if (!summary || Date.now() - summary.createdAt > SUMMARY_TTL_MS) return null;
+    return summary;
+  }
+
+  async alarm(): Promise<void> {
+    await this.ctx.storage.deleteAll();
+  }
+}
+
+function json(body: unknown, status = 200, headers: HeadersInit = {}): Response {
+  return Response.json(body, { status, headers });
+}
+
+function originAllowed(request: Request, url: URL): boolean {
+  const origin = request.headers.get("Origin");
   if (!origin) return true;
-  if (configuredOrigins.has(origin)) return true;
   try {
-    const url = new URL(origin);
-    if (url.host === host) return true;
-    return process.env.NODE_ENV !== "production" &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && url.port === "3000";
+    const parsed = new URL(origin);
+    return parsed.host === url.host || ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
   } catch { return false; }
 }
 
-matchMaker.controller.getCorsHeaders = (headers) => {
-  const origin = headers.get("origin");
-  const allowed = originAllowed(origin, forwardedHost(headers));
-  return {
-    "Access-Control-Allow-Headers": "Origin, X-Requested-With, Content-Type, Accept, Authorization",
-    "Access-Control-Allow-Methods": "GET,HEAD,POST,OPTIONS",
-    "Access-Control-Allow-Credentials": "true",
-    "Access-Control-Allow-Origin": allowed && origin ? origin : "null",
-    "Access-Control-Max-Age": "600",
-    "Vary": "Origin",
-  };
-};
-
-const rateBuckets = new Map<string, { count: number; resetAt: number }>();
-const metadataCache = new Map<string, { title: string; expiresAt: number }>();
-
-const server = defineServer({
-  gracefullyShutdown: false,
-  transport: new WebSocketTransport({
-    maxPayload: 16 * 1024,
-    verifyClient: ({ origin, req }: { origin: string; req: IncomingMessage }) =>
-      originAllowed(origin, String(req.headers["x-forwarded-host"] ?? req.headers.host ?? "")),
-  }),
-  rooms: {
-    game: defineRoom(GameRoom).filterBy(["code"]),
-  },
-  express: (app) => {
-    app.set("trust proxy", process.env.TRUST_PROXY ?? "loopback");
-    app.disable("x-powered-by");
-    app.use((request: Request, response: Response, next: NextFunction) => {
-      response.setHeader("X-Content-Type-Options", "nosniff");
-      response.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-      response.setHeader("X-Frame-Options", "DENY");
-      response.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
-      response.setHeader("Content-Security-Policy", [
-        "default-src 'self'", "script-src 'self' 'unsafe-inline' https://www.youtube.com https://s.ytimg.com",
-        "style-src 'self' 'unsafe-inline'", "img-src 'self' data: https://i.ytimg.com https://img.youtube.com",
-        "frame-src https://www.youtube.com https://www.youtube-nocookie.com", "connect-src 'self'",
-        "font-src 'self' data:", "object-src 'none'", "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'",
-      ].join("; "));
-      if (process.env.NODE_ENV === "production") response.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
-      const origin = request.get("origin");
-      if (origin && !originAllowed(origin, request.get("x-forwarded-host") ?? request.get("host") ?? "")) {
-        response.status(403).json({ error: "Origin not allowed" });
-        return;
-      }
-      if (origin) {
-        response.setHeader("Access-Control-Allow-Origin", origin);
-        response.setHeader("Access-Control-Allow-Credentials", "true");
-        response.setHeader("Vary", "Origin");
-      }
-      if (request.method === "OPTIONS") {
-        response.setHeader("Access-Control-Allow-Methods", "GET,HEAD,POST,OPTIONS");
-        response.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-        response.status(204).end();
-        return;
-      }
-      next();
-    });
-    app.use(["/matchmake", "/api"], (request: Request, response: Response, next: NextFunction) => {
-      const now = Date.now();
-      const key = request.ip || "unknown";
-      const bucket = rateBuckets.get(key);
-      const current = !bucket || bucket.resetAt <= now ? { count: 0, resetAt: now + 60_000 } : bucket;
-      current.count += 1;
-      rateBuckets.set(key, current);
-      response.setHeader("RateLimit-Limit", "120");
-      response.setHeader("RateLimit-Remaining", String(Math.max(0, 120 - current.count)));
-      if (current.count > 120) { response.status(429).json({ error: "Too many room requests" }); return; }
-      next();
-    });
-    app.get("/healthz", (_request: Request, response: Response) => response.json({ ok: true }));
-    app.get("/readyz", (_request: Request, response: Response) => {
-      const ready = GameRoom.store.healthCheck();
-      response.status(ready ? 200 : 503).json({ ok: ready });
-    });
-    app.get("/api/youtube-metadata", async (request: Request, response: Response) => {
-      const videoId = String(request.query.videoId ?? "");
-      if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) { response.status(400).json({ error: "Invalid YouTube video ID" }); return; }
-      const cached = metadataCache.get(videoId);
-      if (cached && cached.expiresAt > Date.now()) { response.json({ title: cached.title }); return; }
-      try {
-        const url = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}`;
-        const upstream = await fetch(url, { signal: AbortSignal.timeout(5_000) });
-        if (!upstream.ok) throw new Error(`YouTube returned ${upstream.status}`);
-        const data = await upstream.json() as { title?: unknown };
-        const title = String(data.title ?? "Unknown Track").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200) || "Unknown Track";
-        if (metadataCache.size >= 1_000) metadataCache.delete(metadataCache.keys().next().value!);
-        metadataCache.set(videoId, { title, expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
-        response.json({ title });
-      } catch (error) {
-        console.error(JSON.stringify({ event: "youtube_metadata_failed", videoId, error: String(error) }));
-        response.status(502).json({ error: "YouTube metadata is unavailable" });
-      }
-    });
-    app.get("/api/summaries/:id", (request: Request, response: Response) => {
-      try {
-        const summary = GameRoom.store.loadSummary(String(request.params.id));
-        if (!summary) { response.status(404).json({ error: "Summary not found" }); return; }
-        response.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
-        response.json(summary);
-      } catch {
-        response.status(400).json({ error: "Invalid summary ID" });
-      }
-    });
-
-    const staticDirectory = path.resolve(process.env.STATIC_DIR ?? "public");
-    if (existsSync(staticDirectory)) app.use(express.static(staticDirectory, { extensions: ["html"] }));
-  },
-});
-
-const maintenance = setInterval(() => {
-  const now = Date.now();
-  for (const [key, bucket] of rateBuckets) if (bucket.resetAt <= now) rateBuckets.delete(key);
-  for (const [key, entry] of metadataCache) if (entry.expiresAt <= now) metadataCache.delete(key);
-  const removed = GameRoom.store.cleanupExpired();
-  if (removed) console.log(JSON.stringify({ event: "expired_rooms_removed", count: removed }));
-}, 60 * 60 * 1000);
-maintenance.unref();
-
-server.listen(port, hostname).then(() => {
-  console.log(JSON.stringify({ event: "server_started", hostname, port }));
-}).catch((error) => {
-  console.error(JSON.stringify({ event: "server_start_failed", error: String(error) }));
-  process.exitCode = 1;
-});
-
-let shuttingDown = false;
-for (const signal of ["SIGTERM", "SIGINT"] as const) {
-  process.on(signal, () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    clearInterval(maintenance);
-    console.log(JSON.stringify({ event: "server_stopping", signal }));
-    void server.gracefullyShutdown(false).finally(() => process.exit(0));
-  });
+async function youtubeMetadata(url: URL, ctx: ExecutionContext): Promise<Response> {
+  const videoId = url.searchParams.get("videoId") ?? "";
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return json({ error: "Invalid YouTube video ID" }, 400);
+  const cacheKey = new Request(`https://youtube-metadata.internal/${videoId}`);
+  const cached = await caches.default.match(cacheKey);
+  if (cached) return cached;
+  try {
+    const oembed = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}`;
+    const upstream = await fetch(oembed, { signal: AbortSignal.timeout(5_000) });
+    if (!upstream.ok) throw new Error(`YouTube returned ${upstream.status}`);
+    const data = await upstream.json() as { title?: unknown };
+    const title = String(data.title ?? "Unknown Track").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200) || "Unknown Track";
+    const response = json({ title }, 200, { "Cache-Control": "public, max-age=86400" });
+    ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
+    return response;
+  } catch (error) {
+    console.error(JSON.stringify({ event: "youtube_metadata_failed", videoId, error: String(error) }));
+    return json({ error: "YouTube metadata is unavailable" }, 502);
+  }
 }
+
+export default {
+  async fetch(request, env, ctx): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/healthz") return json({ ok: true });
+    if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
+    if (!originAllowed(request, url)) return json({ error: "Origin not allowed" }, 403);
+
+    const corsHeaders: Record<string, string> = request.headers.get("Origin")
+      ? { "Access-Control-Allow-Origin": request.headers.get("Origin")!, "Vary": "Origin" }
+      : {};
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: { ...corsHeaders, "Access-Control-Allow-Methods": "GET,HEAD,OPTIONS" } });
+    }
+
+    const room = url.pathname.match(/^\/api\/rooms\/([A-Za-z]{4})$/);
+    if (room) return env.ROOMS.getByName(room[1].toUpperCase()).fetch(new Request(`https://room/${room[1].toUpperCase()}`, request));
+
+    let response: Response;
+    const summary = url.pathname.match(/^\/api\/summaries\/([0-9a-f-]{36})$/i);
+    if (summary) {
+      const found = await env.SUMMARIES.getByName(summary[1].toLowerCase()).load();
+      response = found
+        ? json(found, 200, { "Cache-Control": "public, max-age=300, stale-while-revalidate=3600" })
+        : json({ error: "Summary not found" }, 404);
+    } else if (url.pathname === "/api/youtube-metadata") {
+      response = await youtubeMetadata(url, ctx);
+    } else {
+      response = json({ error: "Not found" }, 404);
+    }
+    response = new Response(response.body, response);
+    for (const [name, value] of Object.entries(corsHeaders)) response.headers.set(name, value);
+    return response;
+  },
+} satisfies ExportedHandler<Env>;

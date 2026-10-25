@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "2-minute-dj",
+  "main": "server/index.ts",
+  "compatibility_date": "2026-10-01",
+  // The statically exported Next.js frontend. Only the API and health check run the Worker.
+  "assets": {
+    "directory": "./out",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+    "run_worker_first": ["/api/*", "/healthz"]
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOMS", "class_name": "GameRoom" },
+      { "name": "SUMMARIES", "class_name": "SummaryArchive" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["GameRoom", "SummaryArchive"] }
+  ],
+  "observability": { "enabled": true }
+}
